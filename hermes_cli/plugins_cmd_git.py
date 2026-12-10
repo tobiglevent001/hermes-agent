@@ -30,6 +30,35 @@ def _pc():
 
 _EXACT_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
+# Read once: tests flip this to exercise the Windows-only ``file://`` handling.
+_IS_WINDOWS = os.name == "nt"
+
+_DRIVE_ABSOLUTE_RE = re.compile(r"^/[A-Za-z]:($|/)")
+
+
+def _git_transport_url(git_url: str) -> str:
+    """The argument to hand git for *git_url*.
+
+    ``file://`` names a local repository, and a local repository is the one source git
+    accepts as a plain filesystem path on every platform. On native Windows the MSYS
+    git re-parses argv and rewrites leading-slash arguments, so ``file:///C:/repo``
+    reaches git as ``/C:/repo`` and the clone dies with "'/C:/repo' does not appear to
+    be a git repository" (#167176) — the URL works only when the calling shell is free
+    of MSYS path conversion. Handing git the native path skips the conversion entirely;
+    network URLs and non-Windows hosts keep the URL untouched.
+    """
+    if not _IS_WINDOWS or not git_url.lower().startswith("file:"):
+        return git_url
+    parsed = urllib.parse.urlsplit(git_url)
+    if parsed.scheme.lower() != "file":
+        return git_url
+    path = urllib.parse.unquote(parsed.path or "")
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        return f"//{parsed.netloc}{path}"          # \\server\share\repo
+    if _DRIVE_ABSOLUTE_RE.match(path):
+        return path[1:]                            # /C:/repo -> C:/repo
+    return path or git_url
+
 
 def _install_metadata_path() -> Path:
     return get_hermes_home() / "plugins" / ".install-metadata.json"
@@ -228,11 +257,12 @@ def _clone_plugin_repo(tmp_clone: Path, git_url: str, revision: Optional[str],
     if not git_exe:
         raise _pc().PluginOperationError("git is not installed or not in PATH.", failure_class="git_missing")
     clone_timeout = _pc()._clone_timeout_seconds()
+    transport_url = _git_transport_url(git_url)
     partial = ["--filter=blob:none"] if subdir else []
     no_checkout = ["--no-checkout"] if revision or subdir else []
-    clone_args = ["clone", "--depth", "1", *partial, *no_checkout, git_url, str(tmp_clone)]
+    clone_args = ["clone", "--depth", "1", *partial, *no_checkout, transport_url, str(tmp_clone)]
     try:
-        result = _pc()._run_plugin_git(git_exe, tmp_clone.parent, *clone_args, auth_url=git_url,
+        result = _pc()._run_plugin_git(git_exe, tmp_clone.parent, *clone_args, auth_url=transport_url,
                                  timeout=clone_timeout)
     except FileNotFoundError as e:
         raise _pc().PluginOperationError("git is not installed or not in PATH.", failure_class="git_missing") from e
